@@ -13,24 +13,30 @@ semaphore so a remote peer cannot exhaust host memory.
 from __future__ import annotations
 
 import argparse
+import gc
 import hmac
 import json
 import os
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from email.parser import BytesParser
 from email.policy import default as DEFAULT_POLICY
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import torch
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from server import Tagger  # noqa: E402
+from server import Tagger, resolve_device  # noqa: E402
 
 DEFAULT_MAX_BODY = 32 * 1024 * 1024
 DEFAULT_MAX_INFLIGHT = 4
+DEFAULT_IDLE_SECONDS = 300
+IDLE_CHECK_SECS = 15
 READ_TIMEOUT_SECS = 30
 LOOPBACK_NAMES = {"127.0.0.1", "::1", "localhost"}
 
@@ -47,6 +53,108 @@ def extract_image(content_type: str, body: bytes) -> bytes | None:
         if payload:
             return payload
     return None
+
+
+class ModelSlot:
+    """Keep the HTTP server resident while loading the model only on demand."""
+
+    def __init__(
+        self,
+        model_dir: Path,
+        device_name: str,
+        half: bool,
+        idle_seconds: int,
+    ) -> None:
+        self.model_dir = model_dir
+        self.device_name = device_name
+        self.half = bool(half)
+        self.idle_seconds = max(0, int(idle_seconds))
+        self.device = resolve_device(device_name)
+        self._effective_half = bool(self.half and self.device.type == "cuda")
+        self._lock = threading.Lock()
+        self._tagger: Tagger | None = None
+        self._last_used = 0.0
+        self._classes = 0
+        self._loads = 0
+        self._unloads = 0
+
+    def _load_locked(self) -> Tagger:
+        if self._tagger is None:
+            started = time.monotonic()
+            tagger = Tagger(self.model_dir, self.device_name, self.half)
+            self._tagger = tagger
+            self._classes = int(tagger.config.num_classes)
+            self._last_used = time.monotonic()
+            self._loads += 1
+            print(
+                f"[model] loaded in {self._last_used - started:.1f}s "
+                f"(device={tagger.device}, loads={self._loads})",
+                file=sys.stderr,
+                flush=True,
+            )
+        return self._tagger
+
+    def tag_paths(self, paths: list[str]) -> list[dict]:
+        with self._lock:
+            tagger = self._load_locked()
+            self._last_used = time.monotonic()
+            try:
+                return tagger.tag_paths(paths)
+            finally:
+                self._last_used = time.monotonic()
+
+    def health(self) -> dict:
+        acquired = self._lock.acquire(timeout=0.2)
+        try:
+            loaded = self._tagger is not None
+            idle_for = time.monotonic() - self._last_used if loaded else 0.0
+            return {
+                "device": str(self.device),
+                "half": self._effective_half,
+                "classes": self._classes,
+                "loaded": loaded,
+                "idle_seconds": round(max(0.0, idle_for), 1),
+                "unload_after_seconds": self.idle_seconds,
+                "loads": self._loads,
+                "unloads": self._unloads,
+            }
+        finally:
+            if acquired:
+                self._lock.release()
+
+    def _unload_locked(self) -> None:
+        if self._tagger is None:
+            return
+        idle_for = max(0.0, time.monotonic() - self._last_used)
+        self._tagger = None
+        self._unloads += 1
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print(
+            f"[model] unloaded after {idle_for:.1f}s idle "
+            f"(unloads={self._unloads})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def unload(self) -> None:
+        with self._lock:
+            self._unload_locked()
+
+    def maybe_unload(self) -> None:
+        if self.idle_seconds <= 0:
+            return
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if (
+                self._tagger is not None
+                and time.monotonic() - self._last_used >= self.idle_seconds
+            ):
+                self._unload_locked()
+        finally:
+            self._lock.release()
 
 
 class TaggerHandler(BaseHTTPRequestHandler):
@@ -83,12 +191,15 @@ class TaggerHandler(BaseHTTPRequestHandler):
             self.reply(401, {"error": "unauthorized"})
             return
         if self.path == "/health":
-            self.reply(200, self.server.health)
+            self.reply(200, self.server.health())
         else:
             self.reply(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
         try:
+            if self.path == "/shutdown":
+                self.handle_shutdown()
+                return
             self.handle_tag()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
@@ -97,6 +208,13 @@ class TaggerHandler(BaseHTTPRequestHandler):
                 self.reply(500, {"error": "internal error"})
             except OSError:
                 pass
+
+    def handle_shutdown(self) -> None:
+        if not self.authorized():
+            self.reply(401, {"error": "unauthorized"})
+            return
+        self.reply(200, {"ok": True, "stopping": True})
+        threading.Thread(target=self.server.stop, daemon=True).start()
 
     def handle_tag(self) -> None:
         if not self.authorized():
@@ -142,8 +260,7 @@ class TaggerHandler(BaseHTTPRequestHandler):
             with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as handle:
                 handle.write(image)
                 path = handle.name
-            with self.server.inference_lock:
-                result = self.server.tagger.tag_paths([path])[0]
+            result = self.server.models.tag_paths([path])[0]
             if not result.get("ok"):
                 detail = result.get("error_detail")
                 if detail:
@@ -168,19 +285,30 @@ class TaggerServer(ThreadingHTTPServer):
     def __init__(
         self,
         address: tuple[str, int],
-        tagger: Tagger,
-        health: dict,
+        models: ModelSlot,
         token: str | None,
         max_body: int,
         max_inflight: int,
     ) -> None:
         super().__init__(address, TaggerHandler)
-        self.tagger = tagger
-        self.health = health
+        self.models = models
         self.token = token
         self.max_body = max_body
         self.slots = threading.BoundedSemaphore(max(1, max_inflight))
-        self.inference_lock = threading.Lock()
+        self.stop_event = threading.Event()
+
+    def health(self) -> dict:
+        return {"ok": True, **self.models.health()}
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.models.unload()
+        self.shutdown()
+
+
+def idle_loop(models: ModelSlot, stop_event: threading.Event) -> None:
+    while not stop_event.wait(IDLE_CHECK_SECS):
+        models.maybe_unload()
 
 
 def main() -> None:
@@ -191,6 +319,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8793, type=int)
     parser.add_argument("--token-file", type=Path)
+    parser.add_argument(
+        "--idle-seconds",
+        type=int,
+        default=int(os.environ.get("KANALIB_TAGGER_IDLE_SECONDS", DEFAULT_IDLE_SECONDS)),
+    )
     parser.add_argument(
         "--max-body",
         type=int,
@@ -214,23 +347,33 @@ def main() -> None:
             f"refusing to bind {args.host} without --token-file or KANALIB_TAGGER_TOKEN"
         )
 
-    tagger = Tagger(args.model, args.device, not args.no_half)
-    health = {
-        "ok": True,
-        "device": str(tagger.device),
-        "half": tagger.half,
-        "classes": int(tagger.config.num_classes),
-    }
+    if not (args.model / "model.safetensors").exists():
+        raise SystemExit(f"model not found: {args.model}")
+
+    models = ModelSlot(
+        args.model,
+        args.device,
+        not args.no_half,
+        args.idle_seconds,
+    )
     server = TaggerServer(
         (args.host, args.port),
-        tagger,
-        health,
+        models,
         token,
         args.max_body,
         args.max_inflight,
     )
-    print(json.dumps(health, ensure_ascii=False), flush=True)
-    server.serve_forever()
+    threading.Thread(
+        target=idle_loop,
+        args=(models, server.stop_event),
+        name="kanalib-tagger-idle",
+        daemon=True,
+    ).start()
+    print(json.dumps(server.health(), ensure_ascii=False), flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        models.unload()
 
 
 if __name__ == "__main__":

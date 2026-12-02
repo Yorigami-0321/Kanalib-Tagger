@@ -40,6 +40,12 @@ CANDIDATE_CAPS = {
     "rating": 4,
 }
 CANDIDATE_FLOOR = 0.005
+# 回传给 ingest 的标签条数。原先固定截到 60，但一张图过阈值的标签常有 65-70 条，
+# 排在后面的 `chibi` / `deformed` 这类低分但决定性的词会被切掉，黑名单因此漏判。
+# 取 200 足够覆盖极端情况，同时不改变单次响应体量级。
+MAX_RETURNED_TAGS = 200
+# `categories[*].top` 只用于分组展示，保留较短列表；判定用的 `tags` 不受此限制。
+CATEGORY_TOP_LIMIT = 40
 # 448 输入只需缩略图；显式限制像素数，避免超大图在 RGBA 画布/tensor 上吃满内存。
 MAX_TAG_PIXELS = 32_000_000
 # 单次推理的图片数上限；配合逐批加载，避免整批解码后同时驻留内存。
@@ -159,16 +165,19 @@ def build_thresholds(
     return thresholds, ranges, defaults
 
 
+def resolve_device(device_name: str) -> torch.device:
+    device = torch.device(
+        "cuda" if device_name == "auto" and torch.cuda.is_available() else device_name
+    )
+    if device.type == "cuda" and not torch.cuda.is_available():
+        return torch.device("cpu")
+    return device
+
+
 class Tagger:
     def __init__(self, model_dir: Path, device_name: str, half: bool):
         self.model_dir = model_dir
-        self.device = torch.device(
-            "cuda"
-            if device_name == "auto" and torch.cuda.is_available()
-            else device_name
-        )
-        if self.device.type == "cuda" and not torch.cuda.is_available():
-            self.device = torch.device("cpu")
+        self.device = resolve_device(device_name)
         self.half = bool(half and self.device.type == "cuda")
 
         expected_guard = os.environ.get("KANALIB_TAGGER_MODEL_SHA256", "").strip().lower()
@@ -257,16 +266,21 @@ class Tagger:
             if indices.numel() > 0:
                 order = torch.argsort(values[indices], descending=True)
                 indices = indices[order]
-            top = [
+            hits = [
                 {
                     "tag": self.tags[start + int(i)],
                     "score": round(float(values[i]), 4),
                     "vocab_index": start + int(i),
                 }
-                for i in indices[:40]
+                for i in indices
             ]
-            categories[category] = {"count": int(indices.numel()), "top": top}
-            for item in top:
+            categories[category] = {
+                "count": int(indices.numel()),
+                "top": hits[:CATEGORY_TOP_LIMIT],
+            }
+            # 黑名单按整张图的标签判定，不能只回传每类前 40 个：
+            # 一张信息量大的图会有 60+ 个过阈值词，靠后的 `chibi` 之类同样要参与拦截。
+            for item in hits:
                 all_tags.append(
                     {
                         "tag": item["tag"],
@@ -328,7 +342,7 @@ class Tagger:
             "rating": rating_value,
             "group": group,
             "categories": categories,
-            "tags": all_tags[:60],
+            "tags": all_tags[:MAX_RETURNED_TAGS],
             "candidates": candidates,
         }
 

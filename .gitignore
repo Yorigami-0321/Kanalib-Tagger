@@ -1,0 +1,26 @@
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 本地模型/推理产物
+models/
+*.log
+
+# 密钥与本地环境变量
+.env
+.env.*
+!.env.example
+
+# 操作系统与 IDE 垃圾文件
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+.vs/
